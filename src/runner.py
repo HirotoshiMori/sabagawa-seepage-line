@@ -212,8 +212,9 @@ def run(
         period = case_cfg["period"]
         start_date = datetime.strptime(period["start_date"], "%Y-%m-%d")
         end_date = datetime.strptime(period["end_date"], "%Y-%m-%d")
-        offset1 = rwl_params["obs_elev"] + rwl_params["slide"][0]
-        offset2 = rwl_params["obs_elev"] + rwl_params["slide"][1]
+        # 表示水位 = 真尾水位 + slide（観測点ごと）
+        offset1 = float(rwl_params["slide"][0])
+        offset2 = float(rwl_params["slide"][1])
         data_folder = paths["data_folder"]
 
         fig_cfg = case_cfg.get("figure") or {}
@@ -373,8 +374,9 @@ def run(
             save_artifacts(out, stacked1, stacked2, stacked3)
 
         write_case_tables(out, stacked1, stacked2, stacked3)
-        offset1 = rwl_params["obs_elev"] + rwl_params["slide"][0]
-        offset2 = rwl_params["obs_elev"] + rwl_params["slide"][1]
+        # 表示水位 = 真尾水位 + slide（観測点ごと）
+        offset1 = float(rwl_params["slide"][0])
+        offset2 = float(rwl_params["slide"][1])
         if obs_params["RWL"] or obs_params["RF"] or obs_params["GWL"]:
             stacked3_plot = gwl_for_plot(
                 stacked3,
