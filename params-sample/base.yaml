@@ -28,7 +28,7 @@ figure:
   font:
     size: 18           # デフォルト（他で未指定のときに使う）
     legend: 16.5       # 凡例の文字サイズ
-    axis_label: 18     # 軸ラベル（xlabel / ylabel）の文字サイズ
+    axis_label: 16.5   # 軸ラベル（xlabel / ylabel）の文字サイズ
     tick: 15           # 軸の目盛りラベル（数値）の文字サイズ
     title: 21          # 各サブプロットのタイトルの文字サイズ
 
