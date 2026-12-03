@@ -101,22 +101,47 @@ def _figure_rcparams(fig_cfg: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _ensure_params_from_sample(project_root: Path) -> None:
+    """params/ が無ければ params-sample/ から新規作成する。既存ファイルは上書きしない。"""
+    sample = project_root / "params-sample"
+    params = project_root / "params"
+    if not sample.is_dir():
+        return
+    params.mkdir(parents=True, exist_ok=True)
+    for src in sample.iterdir():
+        if not src.is_file():
+            continue
+        dst = params / src.name
+        if not dst.exists():
+            dst.write_bytes(src.read_bytes())
+
+
 def _resolve_project_paths() -> tuple[Path, Path]:
-    """params_dir と src のパスを解決する。params-sample 優先、params にフォールバック。"""
-    for name in ("params-sample", "params"):
-        params_dir = Path(name) if Path(name).exists() else Path("..") / name
-        if params_dir.exists():
+    """params_dir と src のパスを解決する。作業用 params 優先、無ければ params-sample。"""
+    # notebooks/ から実行されてもプロジェクト直下を基準にする
+    for root_cand in (Path("."), Path("..")):
+        if (root_cand / "src").is_dir() and (
+            (root_cand / "params").is_dir() or (root_cand / "params-sample").is_dir()
+        ):
+            project_root = root_cand.resolve()
             break
     else:
-        raise FileNotFoundError("params-sample または params フォルダが見つかりません")
-    # Colab 等で cwd が data/params/output 専用フォルダのときは環境変数で src を指定可能
-    env_src = os.environ.get("WATERLEVEL_VIZ_SRC")
-    if env_src and Path(env_src).exists():
-        src_path = Path(env_src).resolve()
-    else:
-        src_path = Path("src") if Path("src").exists() else Path("../src")
-    if not src_path.exists():
-        raise FileNotFoundError("src フォルダが見つかりません")
+        project_root = Path(".").resolve()
+
+    _ensure_params_from_sample(project_root)
+
+    params_dir = None
+    for name in ("params", "params-sample"):
+        cand = project_root / name
+        if cand.is_dir():
+            params_dir = cand
+            break
+    if params_dir is None:
+        raise FileNotFoundError("params または params-sample フォルダが見つかりません")
+
+    src_path = project_root / "src"
+    if not src_path.is_dir():
+        raise FileNotFoundError(f"src フォルダが見つかりません: {src_path}")
     return params_dir, src_path
 
 
@@ -150,10 +175,12 @@ def bootstrap(config_files: list[str] | None = None) -> tuple[RunConfig, list[Pa
     paths = _cfg0["paths"]
     base_dir = paths["base_dir"]
     module_path = paths["module_path"]
-    # Colab 等で cwd が waterlevel_analysis のときは params の ./src が存在しないため環境変数で上書き
-    env_src = os.environ.get("WATERLEVEL_VIZ_SRC")
-    if env_src and os.path.isdir(env_src):
-        module_path = env_src
+    # 相対 module_path はプロジェクト直下（params の親）基準にする
+    project_root = params_dir.parent
+    if not os.path.isabs(module_path):
+        module_path = str((project_root / module_path).resolve())
+    if not os.path.isabs(base_dir):
+        base_dir = str((project_root / base_dir).resolve())
 
     if not os.path.isdir(base_dir):
         raise FileNotFoundError(f"指定されたディレクトリは存在しません: {base_dir}")
@@ -377,6 +404,8 @@ def run(
         # 表示水位 = 真尾水位 + slide（観測点ごと）
         offset1 = float(rwl_params["slide"][0])
         offset2 = float(rwl_params["slide"][1])
+        fig_cfg = case_cfg.get("figure") or {}
+        plt.rcParams.update(_figure_rcparams(fig_cfg))
         if obs_params["RWL"] or obs_params["RF"] or obs_params["GWL"]:
             stacked3_plot = gwl_for_plot(
                 stacked3,

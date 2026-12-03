@@ -4,13 +4,10 @@ create_venv.sh
 pyproject.toml
 uv.lock
 
-# ===== Params（params-sample をコピーして params としてユーザーが編集するため追跡しない） =====
+# ===== 作業データ（GitHub 更新・Colab prepare でも消さない） =====
+# params-sample/ がテンプレ。初回だけ params/ へコピーし、以後は手編集を優先。
 params/
-
-# ===== Data (Colab/学生は各自で用意 or アップロード) =====
 data/
-
-# ===== Output =====
 output/
 
 # ===== Docs（リポジトリでは追跡しない） =====
