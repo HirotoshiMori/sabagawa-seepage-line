@@ -78,37 +78,119 @@ def _format_overlap_conflict_reports(deletable, conflicts, data_label="データ
     return "\n".join(lines) if lines else None
 
 
+def parse_mlit_datetime(series: pd.Series) -> pd.Series:
+    """水文水質DB系の日時列を Timestamp にする。`YYYY/MM/DD 24:00` は翌日 00:00。"""
+    text = series.astype(str).str.strip()
+    is_24 = text.str.contains(r"\s24:", regex=True, na=False)
+    out = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    if (~is_24).any():
+        out.loc[~is_24] = pd.to_datetime(text.loc[~is_24], format="%Y/%m/%d %H:%M", errors="coerce")
+    if is_24.any():
+        date_part = text.loc[is_24].str.split().str[0]
+        out.loc[is_24] = pd.to_datetime(date_part, format="%Y/%m/%d", errors="coerce") + pd.Timedelta(days=1)
+    return out
+
+
+def _read_wl_rf_csv(file_path: str) -> pd.DataFrame:
+    """年次 CSV（日時,データ,属性,暫定フラグ）を読み、日付 index・値 列の DataFrame を返す。"""
+    df = pd.read_csv(file_path, encoding="cp932")
+    if "日時" not in df.columns or "データ" not in df.columns:
+        raise ValueError(f"想定外の列です（日時/データが必要）: {file_path} -> {list(df.columns)}")
+    out = pd.DataFrame(
+        {
+            "日付": parse_mlit_datetime(df["日時"]),
+            "値": pd.to_numeric(df["データ"], errors="coerce"),
+        }
+    )
+    out = out.dropna(subset=["日付"])
+    # 欠測コード・空白を NaN に揃える（旧 .dat 互換）
+    out["値"] = out["値"].replace([-9999.99, -9999.0], float("nan"))
+    return out
+
+
+def _read_wl_rf_dat_wide(file_path: str) -> pd.DataFrame:
+    """旧形式の月次 .dat（横持ち・header=9）を読み込む。"""
+    df = pd.read_csv(file_path, encoding="shift_jis", header=9)
+    if "Unnamed: 0" in df.columns:
+        df = df.rename(columns={"Unnamed: 0": "日付"})
+    df = df.loc[:, ~df.columns.str.startswith("Unnamed:")]
+    return df
+
+
+def proc_wl_rf_df(df):
+    """旧形式の横持ち DataFrame（日付 + N時列）を縦持ち（日付 index, 値）に変換する。"""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["値"])
+    # 既に縦持ち（値列のみ）ならそのまま返す
+    if list(df.columns) == ["値"] or (len(df.columns) == 1 and "値" in df.columns):
+        out = df[["値"]].copy()
+        out.index = pd.to_datetime(out.index)
+        return out.sort_index().astype(float)
+
+    stacked = df.stack().reset_index()
+    stacked.columns = ["日付", "時間", "値"]
+    stacked["時間"] = stacked["時間"].astype(str).str.extract(r"(\d+)")[0].astype(int)
+    stacked["日付"] = pd.to_datetime(stacked["日付"])
+    mask = stacked["時間"] == 24
+    stacked.loc[mask, "日付"] += pd.Timedelta(days=1)
+    stacked.loc[mask, "時間"] = 0
+    stacked["日付"] = pd.to_datetime(
+        stacked["日付"].dt.strftime("%Y-%m-%d") + " " + stacked["時間"].astype(str) + ":00"
+    )
+    stacked = stacked.set_index("日付").sort_index()
+    stacked = stacked.drop(columns="時間")
+    stacked.replace(["閉局", "　", " ", "", -9999.99, -9999.0], float("nan"), inplace=True)
+    return stacked.astype(float)
+
+
 def proc_wl_rf_files(folder_path, report_overlaps_conflicts=True, verbose=True):
-    """指定したフォルダ内の.datファイルを読み込んで結合したdataframeを返す関数。
-    report_overlaps_conflicts=True のとき、重複・衝突を検出して表示する。
+    """河川水位・降雨フォルダを読み、日付 index・値 列の DataFrame を返す。
+
+    優先: 年次 CSV（日時,データ,...）。無ければ旧月次 .dat。
     """
-    def read_dat_file(file_path):
-        """指定した.datファイルを読み込んでdataframeに変換する関数"""
-        df = pd.read_csv(file_path, encoding='shift_jis', header=9)
-        if 'Unnamed: 0' in df.columns:
-            df = df.rename(columns={'Unnamed: 0': '日付'})
-        df = df.loc[:, ~df.columns.str.startswith('Unnamed:')]
-        return df
+    if not os.path.isdir(folder_path):
+        return pd.DataFrame(columns=["値"])
 
-    dat_files = natsorted([f for f in os.listdir(folder_path) if f.endswith('.dat')])
+    csv_files = natsorted([f for f in os.listdir(folder_path) if f.lower().endswith(".csv")])
+    dat_files = natsorted([f for f in os.listdir(folder_path) if f.lower().endswith(".dat")])
+    label = "河川水位" if "riverlevel" in folder_path else "降雨"
+
+    if csv_files:
+        rows = []
+        for name in csv_files:
+            path = os.path.join(folder_path, name)
+            part = _read_wl_rf_csv(path)
+            part["_file"] = name
+            rows.append(part)
+        long = pd.concat(rows, ignore_index=True)
+        if report_overlaps_conflicts and verbose and len(csv_files) > 1:
+            deletable, conflicts = _report_overlaps_conflicts_wl_rf(long)
+            report = _format_overlap_conflict_reports(deletable, conflicts, label)
+            if report:
+                print(report)
+        long = long.drop(columns=["_file"], errors="ignore")
+        long = long.dropna(subset=["日付"]).set_index("日付").sort_index()
+        # 同一時刻が複数年ファイルに跨る場合は後勝ち
+        long = long[~long.index.duplicated(keep="last")]
+        return long[["値"]].astype(float)
+
     if not dat_files:
-        return pd.DataFrame()
+        return pd.DataFrame(columns=["値"])
 
-    # ファイルごとに読み込み、_file を付与してから結合
     dfs = []
     for dat_file in dat_files:
         path = os.path.join(folder_path, dat_file)
-        df = read_dat_file(path)
+        df = _read_wl_rf_dat_wide(path)
         df["_file"] = dat_file
         dfs.append(df)
-
     merged_df = pd.concat(dfs, ignore_index=True)
 
-    # 重複・衝突の検出用に stack 形式を一時作成
     if report_overlaps_conflicts and verbose and len(dfs) > 1:
         time_cols = [c for c in merged_df.columns if c not in ("日付", "_file")]
-        long = merged_df.melt(id_vars=["日付", "_file"], value_vars=time_cols, var_name="時間", value_name="値")
-        long["時間"] = long["時間"].str.extract(r"(\d+)")[0].astype(int)
+        long = merged_df.melt(
+            id_vars=["日付", "_file"], value_vars=time_cols, var_name="時間", value_name="値"
+        )
+        long["時間"] = long["時間"].astype(str).str.extract(r"(\d+)")[0].astype(int)
         long["日付"] = pd.to_datetime(long["日付"])
         mask24 = long["時間"] == 24
         long.loc[mask24, "日付"] = long.loc[mask24, "日付"] + pd.Timedelta(days=1)
@@ -118,33 +200,13 @@ def proc_wl_rf_files(folder_path, report_overlaps_conflicts=True, verbose=True):
         )
         long = long.drop(columns="時間")
         deletable, conflicts = _report_overlaps_conflicts_wl_rf(long)
-        label = "河川水位" if "riverlevel" in folder_path else "降雨"
         report = _format_overlap_conflict_reports(deletable, conflicts, label)
         if report:
             print(report)
 
     merged_df = merged_df.drop(columns=["_file"], errors="ignore")
-    merged_df.set_index("日付", inplace=True)
-    return merged_df
-
-
-def proc_wl_rf_df(df):
-    """指定したDataFrameを加工する関数"""
-    stacked = df.stack().reset_index()  # DataFrameをstack
-    stacked.columns = ['日付', '時間', '値']  # 列名の変更
-
-    # 時間の抽出と日付の変換
-    stacked['時間'] = stacked['時間'].str.extract(r'(\d+)時')[0].astype(int)
-    stacked['日付'] = pd.to_datetime(stacked['日付'])
-    mask = stacked['時間'] == 24  # "24時"を"0時"に変更し、日付を1日進める
-    stacked.loc[mask, '日付'] += pd.Timedelta(days=1)
-    stacked.loc[mask, '時間'] = 0
-    stacked['日付'] = pd.to_datetime(stacked['日付'].dt.strftime('%Y-%m-%d') + ' ' + stacked['時間'].astype(str) + ':00')
-    stacked.set_index('日付', inplace=True)
-    stacked = stacked.sort_index()
-    stacked.drop(columns='時間', inplace=True)
-    stacked.replace(["閉局", "　", " ", "", -9999.99], float("nan"), inplace=True)  # "閉局"と空白をNaNに変更
-    return stacked.astype(float)  # float型に変換
+    merged_df = merged_df.set_index("日付")
+    return proc_wl_rf_df(merged_df)
 
 
 def _report_overlaps_conflicts_oyo(file_dfs):
@@ -420,11 +482,10 @@ def proc_files_inc(folder_path, parts, fnames, maint_dates, t_inc_params):
 
 
 def process_data(flag, folder_path, verbose=True):
-    """データ処理を一般化するためのヘルパー関数。"""
+    """河川水位・降雨フォルダを読み、日付 index・値 列の DataFrame を返す。"""
     if flag == 1:
-        merged_df = proc_wl_rf_files(folder_path, verbose=verbose)
-        stacked = proc_wl_rf_df(merged_df)
-        return stacked
+        # proc_wl_rf_files は CSV/旧.dat とも縦持ちで返す
+        return proc_wl_rf_files(folder_path, verbose=verbose)
     return None
 
 

@@ -170,6 +170,7 @@ def plot_waterlevel_figures(
             stacked3=stacked3,
             fig_name_7_8k="waterlevel-7.8k-unfiltered.png",
             fig_name_8_0k="waterlevel-8.0k-unfiltered.png",
+            fig_name_combined="waterlevel-combined-unfiltered.png",
             **plot_kw,
         )
     plt_wl_rf(stacked3=stacked3_plot, **plot_kw)
