@@ -16,14 +16,18 @@ _LEGEND_DISPLAY_NAMES = {
 }
 # 凡例列のために軸幅を残す割合（残りを右側の外側凡例へ）
 _AXES_WIDTH_FRAC = 0.78
+# ylabel（Rainfall (mm/h) など）が切れないよう左端を確保
+_LEFT_MARGIN = 0.10
 
 
 def _place_legends_outside(fig, legend_axes: Iterable) -> None:
-    """全軸を同じ幅に縮め、指定軸の凡例を右側外側に置く。"""
+    """全軸を同じ幅に縮め、指定軸の凡例を右側外側に置く。左余白で軸ラベルの見切れを防ぐ。"""
     fig.tight_layout()
     for ax in fig.axes:
         box = ax.get_position()
-        ax.set_position([box.x0, box.y0, box.width * _AXES_WIDTH_FRAC, box.height])
+        width = box.width * _AXES_WIDTH_FRAC
+        x0 = max(box.x0, _LEFT_MARGIN)
+        ax.set_position([x0, box.y0, width, box.height])
     for ax in legend_axes:
         handles, labels = ax.get_legend_handles_labels()
         if not handles:
@@ -108,7 +112,7 @@ def _draw_waterlevel(
 def _save_or_show(fig, out: Any, fig_name: str | None, legend_axes: Iterable) -> None:
     _place_legends_outside(fig, legend_axes)
     if out is not None and fig_name is not None:
-        fig.savefig(out.fig_path(fig_name), bbox_inches="tight", pad_inches=0.15)
+        fig.savefig(out.fig_path(fig_name), bbox_inches="tight", pad_inches=0.35)
         plt.close(fig)
     else:
         plt.show()
