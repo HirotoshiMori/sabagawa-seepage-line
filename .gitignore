@@ -2,8 +2,7 @@
 context.md
 
 # ===== 作業データ（GitHub 更新・Colab prepare でも消さない） =====
-# params-sample/ がテンプレ。初回だけ params/ へコピーし、以後は手編集を優先。
-params/
+# params/ は Git 管理（設定の正本）。data/ と output/ のみローカル専用。
 data/
 output/
 

@@ -21,7 +21,7 @@ _COLAB_DATA_ROOT = Path("/content/sabagawa-seepage-line-data")
 
 @dataclass
 class RunConfig:
-    """実行設定（params-sample から読み込んだもの）"""
+    """実行設定（params/ から読み込んだもの）"""
     use_cached_artifacts: bool
     use_median_filter: bool
     median_window: int | None
@@ -117,43 +117,19 @@ def _figure_rcparams(fig_cfg: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def _ensure_params_from_sample(project_root: Path) -> None:
-    """params/ が無ければ params-sample/ から新規作成する。既存ファイルは上書きしない。"""
-    sample = project_root / "params-sample"
-    params = project_root / "params"
-    if not sample.is_dir():
-        return
-    params.mkdir(parents=True, exist_ok=True)
-    for src in sample.iterdir():
-        if not src.is_file():
-            continue
-        dst = params / src.name
-        if not dst.exists():
-            dst.write_bytes(src.read_bytes())
-
-
 def _resolve_project_paths() -> tuple[Path, Path]:
-    """params_dir と src のパスを解決する。作業用 params 優先、無ければ params-sample。"""
+    """params_dir と src のパスを解決する。"""
     # notebooks/ から実行されてもプロジェクト直下を基準にする
     for root_cand in (Path("."), Path("..")):
-        if (root_cand / "src").is_dir() and (
-            (root_cand / "params").is_dir() or (root_cand / "params-sample").is_dir()
-        ):
+        if (root_cand / "src").is_dir() and (root_cand / "params").is_dir():
             project_root = root_cand.resolve()
             break
     else:
         project_root = Path(".").resolve()
 
-    _ensure_params_from_sample(project_root)
-
-    params_dir = None
-    for name in ("params", "params-sample"):
-        cand = project_root / name
-        if cand.is_dir():
-            params_dir = cand
-            break
-    if params_dir is None:
-        raise FileNotFoundError("params または params-sample フォルダが見つかりません")
+    params_dir = project_root / "params"
+    if not params_dir.is_dir():
+        raise FileNotFoundError(f"params フォルダが見つかりません: {params_dir}")
 
     src_path = project_root / "src"
     if not src_path.is_dir():

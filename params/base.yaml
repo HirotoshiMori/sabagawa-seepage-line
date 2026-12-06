@@ -59,7 +59,7 @@ filter_params:
 # paths: データやコードの「フォルダの場所」を指定
 # -----------------------------------------------------------------------------
 # 相対パスは sabagawa-seepage-line プロジェクト直下基準です。
-# data/ / params/ / output/ は Git 管理外。Colab の更新（prepare_colab）でも消しません。
+# data/ と output/ は Git 管理外（Colab の prepare でも消さない）。params/ は Git 管理。
 paths:
   base_dir: "./"                      # 実行時の基準ディレクトリ。通常は "./" のままでよい。
   data_folder: "./data/sabagawa"     # 河川水位・降雨・堤体内水位の元データが入っているフォルダ。
