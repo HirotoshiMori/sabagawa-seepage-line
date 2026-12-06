@@ -108,8 +108,12 @@ class OutputManager:
         root.addHandler(self._log_handler)
         root.setLevel(logging.DEBUG)
         self._log_handler.setLevel(logging.DEBUG)
-        # Colab 既定の StreamHandler へ PIL DEBUG が流れないようにする
+        # Colab の画面出力は INFO 以上だけ（PIL DEBUG 連打を止める）
+        for h in root.handlers:
+            if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler):
+                h.setLevel(logging.INFO)
         logging.getLogger("PIL").setLevel(logging.WARNING)
+        logging.getLogger("PIL.PngImagePlugin").setLevel(logging.WARNING)
         logging.getLogger("matplotlib").setLevel(logging.WARNING)
         logging.info("Run started at %s (case_id=%s)", self._run_started_at.isoformat(), self.case_id)
 

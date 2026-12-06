@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import sys
@@ -17,6 +18,17 @@ import matplotlib.pyplot as plt
 
 _DEFAULT_FONT_SIZE = 12.0
 _COLAB_DATA_ROOT = Path("/content/sabagawa-seepage-line-data")
+
+
+def _quiet_console_logging() -> None:
+    """Colab 画面の PIL DEBUG などを抑える（run.log の FileHandler は触らない）。"""
+    root = logging.getLogger()
+    for h in root.handlers:
+        if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler):
+            h.setLevel(logging.INFO)
+    logging.getLogger("PIL").setLevel(logging.WARNING)
+    logging.getLogger("PIL.PngImagePlugin").setLevel(logging.WARNING)
+    logging.getLogger("matplotlib").setLevel(logging.WARNING)
 
 
 @dataclass
@@ -287,6 +299,7 @@ def run(
         plot_waterlevel_figures,
     )
 
+    _quiet_console_logging()
     cfg = run_config
     verbose = cfg.verbose
     n_jobs = max(1, int(cfg.n_jobs or 1))
