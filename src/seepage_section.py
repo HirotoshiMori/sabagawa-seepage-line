@@ -276,7 +276,7 @@ def render_seepage_on_section(
 
     # 浸潤線
     if len(line_pts) >= 2:
-        draw.line(line_pts, fill=color, width=2)
+        draw.line(line_pts, fill=color, width=4)
 
     # 左上: 断面位置 + 日時（黒字）
     title = section_title or Path(image_path).stem
@@ -286,39 +286,68 @@ def render_seepage_on_section(
         meta = str(title)
     _draw_text_fit(draw, (8, 4), meta, font=font_meta, fill=black, canvas_w=canvas_w, canvas_h=canvas_h)
 
-    # 河川水位記号・標高（観測井より左の余白）
+    # 河川水位記号・標高（逆三角形の真上）
     sym_x = float(river_x_left) + 36
     _draw_water_symbol(draw, sym_x, y_river, color)
     river_label = f"+{river_elev:.2f}m"
     rb = font_r.getbbox(river_label)
-    rh = rb[3] - rb[1]
+    tw_r = rb[2] - rb[0]
+    tri_top = y_river - 10  # _draw_water_symbol の三角形上端
     _draw_text_fit(
         draw,
-        (sym_x + 12, y_river - rh - 6),
+        (sym_x - tw_r / 2, tri_top - 3 - rb[3]),
         river_label,
         font=font_r,
         fill=color,
         canvas_w=canvas_w,
         canvas_h=canvas_h,
+        margin=2,
     )
 
-    # 観測点ラベル: 追加した下余白へ。隣接は段違い
-    # 下段: インク下端が canvas_h - bottom_margin になるよう y を決める
+    # 観測点ラベル（上下位置は下余白で揃える）
+    # - 川裏法肩 (shoulder): 同じ高さ帯で井戸の左側へ旗出し
+    # - その他: 下余白へ。隣接は段違い
     y_row0 = canvas_h - bottom_margin - int(sb0[3])
     y_row1 = y_row0 - th0 - row_gap
-    x_offsets = {"front": -36, "shoulder": 40, "slope": -40, "toe": 36}
+    x_offsets = {"front": -36, "slope": 36, "toe": 36}
     for i, (part, x, y, elev) in enumerate(label_pts):
         draw.ellipse([(x - 2, y - 2), (x + 2, y + 2)], fill=color)
-        label_y = y_row0 if i % 2 == 0 else y_row1
         text = f"+{elev:.3f}m"
         tb = font.getbbox(text)
         tw = tb[2] - tb[0]
+        label_y = y_row0 if i % 2 == 0 else y_row1
+        y_clear = max(y + 8, bh - 4)
+        line_y = max(label_y - 1, y_clear)
+
+        if part == "shoulder":
+            # 下へ下ろしてから左へ旗出し（他ラベルと同じ高さ帯）
+            gap = 8
+            x_right = x - gap
+            x_left = x_right - tw
+            if x_left < 2:
+                x_left = 2.0
+                x_right = x_left + tw
+            draw.line(
+                [(x, y), (x, line_y), (x_right, line_y)],
+                fill=_BLUE_SOFT,
+                width=1,
+            )
+            _draw_text_fit(
+                draw,
+                (x_left, label_y),
+                text,
+                font=font,
+                fill=color,
+                canvas_w=canvas_w,
+                canvas_h=canvas_h,
+                margin=bottom_margin,
+            )
+            continue
+
         x_text = x + x_offsets.get(part, 0)
         x_text = min(max(x_text, tw / 2 + 2), canvas_w - tw / 2 - 2)
-        # 観測井バー下端〜余白帯へ案内線（文字の上端まで）
-        y_clear = max(y + 8, bh - 4)
         draw.line(
-            [(x, y), (x, y_clear), (x, max(label_y - 1, y_clear)), (x_text, max(label_y - 1, y_clear))],
+            [(x, y), (x, line_y), (x_text, line_y)],
             fill=_BLUE_SOFT,
             width=1,
         )
