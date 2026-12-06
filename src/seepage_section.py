@@ -107,6 +107,7 @@ def _load_font(size: int = 14) -> ImageFont.ImageFont:
     for name in (
         "/System/Library/Fonts/Supplemental/Arial.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         "DejaVuSans.ttf",
         "Arial.ttf",
     ):
@@ -162,10 +163,10 @@ def render_seepage_on_section(
     im = _remove_outer_frame(Image.open(image_path))
     overlay = Image.new("RGBA", im.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    # 水位数字は従来 13/14 の 1.5 倍
-    font = _load_font(20)
-    font_r = _load_font(21)
-    font_meta = _load_font(16)
+    # 断面 PNG が小さい（約 870x270）ので、CAD 文字に近いサイズにする
+    font = _load_font(28)
+    font_r = _load_font(30)
+    font_meta = _load_font(18)
     black = (0, 0, 0, 255)
 
     y_river = elev_to_y(river_elev, elev_ref, y_ref, px_per_m)
@@ -199,24 +200,27 @@ def render_seepage_on_section(
         meta = f"{title}  {pd.Timestamp(when).strftime('%Y-%m-%d %H:%M')}"
     else:
         meta = str(title)
-    draw.text((8, 6), meta, fill=black, font=font_meta)
+    draw.text((8, 4), meta, fill=black, font=font_meta)
 
     # 河川水位記号・標高（観測井より左の余白）
     sym_x = float(river_x_left) + 36
     _draw_water_symbol(draw, sym_x, y_river, color)
     river_label = f"+{river_elev:.2f}m"
-    draw.text((sym_x + 12, y_river - 28), river_label, fill=color, font=font_r)
+    rb = draw.textbbox((0, 0), river_label, font=font_r)
+    rh = rb[3] - rb[1]
+    draw.text((sym_x + 12, y_river - rh - 6), river_label, fill=color, font=font_r)
 
     # 観測点ラベル: 観測井より下へ。隣接ラベルは段違いにして重なりを避ける
     sample = "+00.000m"
-    th0 = draw.textbbox((0, 0), sample, font=font)[3]
+    sb = draw.textbbox((0, 0), sample, font=font)
+    th0 = sb[3] - sb[1]
     # バー下端(~211)より下、画像下端から余裕
-    y_bottom = im.size[1] - 4
-    row_h = th0 + 2
+    y_bottom = im.size[1] - 2
+    row_h = th0 + 1
     # 2段: 下段=偶数列、上段=奇数列
     y_row0 = y_bottom - th0
     y_row1 = y_row0 - row_h
-    x_offsets = {"front": -22, "shoulder": 22, "slope": -22, "toe": 22}
+    x_offsets = {"front": -28, "shoulder": 28, "slope": -28, "toe": 28}
     for i, (part, x, y, elev) in enumerate(label_pts):
         draw.ellipse([(x - 2, y - 2), (x + 2, y + 2)], fill=color)
         label_y = y_row0 if i % 2 == 0 else y_row1

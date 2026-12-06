@@ -107,6 +107,10 @@ class OutputManager:
         root = logging.getLogger()
         root.addHandler(self._log_handler)
         root.setLevel(logging.DEBUG)
+        self._log_handler.setLevel(logging.DEBUG)
+        # Colab 既定の StreamHandler へ PIL DEBUG が流れないようにする
+        logging.getLogger("PIL").setLevel(logging.WARNING)
+        logging.getLogger("matplotlib").setLevel(logging.WARNING)
         logging.info("Run started at %s (case_id=%s)", self._run_started_at.isoformat(), self.case_id)
 
     def finish_run(self) -> None:
