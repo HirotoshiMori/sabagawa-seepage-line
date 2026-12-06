@@ -181,6 +181,38 @@ def _remove_outer_frame(im: Image.Image) -> Image.Image:
     return Image.fromarray(arr, mode="RGBA")
 
 
+def _draw_text_fit(
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[float, float],
+    text: str,
+    *,
+    font: ImageFont.ImageFont,
+    fill,
+    canvas_w: int,
+    canvas_h: int,
+    margin: int = 2,
+) -> tuple[int, int, int, int]:
+    """文字を描き、キャンバス内に収まるよう必要ならずらす。戻り値は最終 bbox。"""
+    x, y = float(xy[0]), float(xy[1])
+    bbox = draw.textbbox((x, y), text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    # 左上基準で描いている想定: はみ出し分だけ平行移動
+    dx = 0.0
+    dy = 0.0
+    if bbox[0] < margin:
+        dx = margin - bbox[0]
+    if bbox[2] > canvas_w - margin:
+        dx = (canvas_w - margin) - bbox[2]
+    if bbox[1] < margin:
+        dy = margin - bbox[1]
+    if bbox[3] > canvas_h - margin:
+        dy = (canvas_h - margin) - bbox[3]
+    x2, y2 = x + dx, y + dy
+    draw.text((x2, y2), text, fill=fill, font=font)
+    return draw.textbbox((x2, y2), text, font=font)
+
+
 def render_seepage_on_section(
     image_path: Path,
     out_path: Path,
@@ -199,16 +231,27 @@ def render_seepage_on_section(
     color: tuple[int, int, int, int] = _BLUE,
 ) -> Path:
     """断面 PNG に浸潤線・水位記号・標高ラベルを描いて保存する。"""
-    im = _remove_outer_frame(Image.open(image_path))
-    overlay = Image.new("RGBA", im.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
+    base = _remove_outer_frame(Image.open(image_path)).convert("RGBA")
+    bw, bh = base.size
     # 文字サイズは「画像上の目標高さ[px]」で決める（OS フォント差を吸収）
-    # 既定: 画像高さの約 6%（872x270 なら ≈16px ≈ DejaVu 22pt）
-    elev_h = float(elev_label_height_px) if elev_label_height_px else max(12.0, im.size[1] * 0.06)
+    elev_h = float(elev_label_height_px) if elev_label_height_px else max(12.0, bh * 0.06)
     font = _font_for_pixel_height("+12.495m", elev_h)
     font_r = _font_for_pixel_height("+12.56m", elev_h * 1.05)
     font_meta = _font_for_pixel_height("7k800  2022-09-19 13:00", elev_h * 0.75)
     black = (0, 0, 0, 255)
+
+    sample = "+00.000m"
+    sb0 = font.getbbox(sample)
+    th0 = int(sb0[3] - sb0[1])
+    row_gap = 5
+    bottom_margin = 12
+    # draw.text((x,y)) の実インク下端 ≈ y + sb0[3] なので、2段＋余白分の白帯を確保
+    pad_bottom = int(sb0[3] + th0 + row_gap + bottom_margin + 10)
+    im = Image.new("RGBA", (bw, bh + pad_bottom), (255, 255, 255, 255))
+    im.paste(base, (0, 0))
+    overlay = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    canvas_w, canvas_h = im.size
 
     y_river = elev_to_y(river_elev, elev_ref, y_ref, px_per_m)
     meet = _intersect_slope(river_slope or [], y_river)
@@ -241,43 +284,54 @@ def render_seepage_on_section(
         meta = f"{title}  {pd.Timestamp(when).strftime('%Y-%m-%d %H:%M')}"
     else:
         meta = str(title)
-    draw.text((8, 4), meta, fill=black, font=font_meta)
+    _draw_text_fit(draw, (8, 4), meta, font=font_meta, fill=black, canvas_w=canvas_w, canvas_h=canvas_h)
 
     # 河川水位記号・標高（観測井より左の余白）
     sym_x = float(river_x_left) + 36
     _draw_water_symbol(draw, sym_x, y_river, color)
     river_label = f"+{river_elev:.2f}m"
-    rb = draw.textbbox((0, 0), river_label, font=font_r)
+    rb = font_r.getbbox(river_label)
     rh = rb[3] - rb[1]
-    draw.text((sym_x + 12, y_river - rh - 6), river_label, fill=color, font=font_r)
+    _draw_text_fit(
+        draw,
+        (sym_x + 12, y_river - rh - 6),
+        river_label,
+        font=font_r,
+        fill=color,
+        canvas_w=canvas_w,
+        canvas_h=canvas_h,
+    )
 
-    # 観測点ラベル: 観測井より下へ。隣接ラベルは段違いにして重なりを避ける
-    sample = "+00.000m"
-    sb = draw.textbbox((0, 0), sample, font=font)
-    th0 = sb[3] - sb[1]
-    # バー下端(~211)より下、画像下端から余裕
-    y_bottom = im.size[1] - 2
-    row_h = th0 + 1
-    # 2段: 下段=偶数列、上段=奇数列
-    y_row0 = y_bottom - th0
-    y_row1 = y_row0 - row_h
-    x_offsets = {"front": -28, "shoulder": 28, "slope": -28, "toe": 28}
+    # 観測点ラベル: 追加した下余白へ。隣接は段違い
+    # 下段: インク下端が canvas_h - bottom_margin になるよう y を決める
+    y_row0 = canvas_h - bottom_margin - int(sb0[3])
+    y_row1 = y_row0 - th0 - row_gap
+    x_offsets = {"front": -36, "shoulder": 40, "slope": -40, "toe": 36}
     for i, (part, x, y, elev) in enumerate(label_pts):
         draw.ellipse([(x - 2, y - 2), (x + 2, y + 2)], fill=color)
         label_y = y_row0 if i % 2 == 0 else y_row1
-        x_text = x + x_offsets.get(part, 0)
         text = f"+{elev:.3f}m"
-        bbox = draw.textbbox((0, 0), text, font=font)
-        tw = bbox[2] - bbox[0]
-        x_text = min(max(x_text, tw / 2 + 2), im.size[0] - tw / 2 - 2)
-        # 観測井を避けるため、いったんバー下(y>=215)まで下ろしてから横へ
-        y_clear = max(y + 8, 215)
+        tb = font.getbbox(text)
+        tw = tb[2] - tb[0]
+        x_text = x + x_offsets.get(part, 0)
+        x_text = min(max(x_text, tw / 2 + 2), canvas_w - tw / 2 - 2)
+        # 観測井バー下端〜余白帯へ案内線（文字の上端まで）
+        y_clear = max(y + 8, bh - 4)
         draw.line(
-            [(x, y), (x, y_clear), (x, label_y - 1), (x_text, label_y - 1)],
+            [(x, y), (x, y_clear), (x, max(label_y - 1, y_clear)), (x_text, max(label_y - 1, y_clear))],
             fill=_BLUE_SOFT,
             width=1,
         )
-        draw.text((x_text - tw / 2, label_y), text, fill=color, font=font)
+        _draw_text_fit(
+            draw,
+            (x_text - tw / 2, label_y),
+            text,
+            font=font,
+            fill=color,
+            canvas_w=canvas_w,
+            canvas_h=canvas_h,
+            margin=bottom_margin,
+        )
 
     composed = Image.alpha_composite(im, overlay)
     out_path = Path(out_path)
