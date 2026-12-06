@@ -149,6 +149,7 @@ def plot_waterlevel_figures(
     """
     水位・降雨・堤体内水位のグラフを描画し figures/ に保存する。
     フィルタ有効かつ save_both_filter_figures のとき、適用前（unfiltered）と適用後の両方を保存。
+    断面図への浸潤線追記（section_params）もここで行う。
     """
     graph_params = cfg["graph_params"]
     filter_on = use_median_filter or use_sg_filter
@@ -174,3 +175,22 @@ def plot_waterlevel_figures(
             **plot_kw,
         )
     plt_wl_rf(stacked3=stacked3_plot, **plot_kw)
+
+    # 最高河川水位時点の浸潤線を断面図へ追記
+    section_params = cfg.get("section_params")
+    if section_params and section_params.get("enabled", True):
+        from seepage_section import plot_seepage_sections
+
+        # output/{case}/ の親の親がプロジェクトルート
+        project_root = Path(out.case_dir).resolve().parent.parent
+        plot_seepage_sections(
+            section_params=section_params,
+            base_dir=project_root,
+            stacked1=stacked1,
+            stacked3=stacked3,
+            rwl_slides=(offset1, offset2),
+            start_date=start_date,
+            end_date=end_date,
+            out_dir=out.case_dir / "figures",
+            verbose=True,
+        )

@@ -1,0 +1,334 @@
+"""
+断面図（7k800 / 8k000）に、各年の最高河川水位時点の浸潤線を追記する。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Sequence
+
+import pandas as pd
+from PIL import Image, ImageDraw, ImageFont
+
+_PARTS = ("front", "shoulder", "slope", "toe")
+_BLUE = (0, 102, 204, 255)
+_BLUE_SOFT = (0, 102, 204, 220)
+
+
+def _resolve_path(base_dir: str | Path, maybe_relative: str) -> Path:
+    p = Path(maybe_relative)
+    if p.is_absolute():
+        return p
+    return (Path(base_dir) / p).resolve()
+
+
+def elev_to_y(elev: float, elev_ref: float, y_ref: float, px_per_m: float) -> float:
+    """標高 [m] → 画像 Y（上が小さい）。"""
+    return float(y_ref) - (float(elev) - float(elev_ref)) * float(px_per_m)
+
+
+def find_max_river_time(
+    river: pd.DataFrame | None,
+    slide: float,
+    start_date,
+    end_date,
+) -> tuple[pd.Timestamp | None, float | None]:
+    """期間内の最高表示河川水位（真尾 + slide）とその時刻。"""
+    if river is None or river.empty or "値" not in river.columns:
+        return None, None
+    s = river["値"].astype(float) + float(slide)
+    s = s.loc[(s.index >= pd.Timestamp(start_date)) & (s.index <= pd.Timestamp(end_date))]
+    s = s.dropna()
+    if s.empty:
+        return None, None
+    t = s.idxmax()
+    return pd.Timestamp(t), float(s.loc[t])
+
+
+def gwl_at_time(
+    groundwater: pd.DataFrame | None,
+    when: pd.Timestamp,
+    prefix: str,
+) -> dict[str, float]:
+    """指定時刻（最近傍）の堤体内水位。欠損は除く。"""
+    out: dict[str, float] = {}
+    if groundwater is None or groundwater.empty or when is None:
+        return out
+    row = groundwater.reindex([when], method="nearest").iloc[0]
+    for part in _PARTS:
+        col = f"{prefix} {part}"
+        if col not in groundwater.columns:
+            continue
+        val = row[col]
+        if pd.isna(val):
+            continue
+        out[part] = float(val)
+    return out
+
+
+def _intersect_slope(
+    slope_pts: Sequence[Sequence[float]],
+    y_target: float,
+) -> tuple[float, float] | None:
+    """川表法面ポリラインと水平水位 y_target の交点（左から最初）。"""
+    if not slope_pts or len(slope_pts) < 2:
+        return None
+    pts = [(float(x), float(y)) for x, y in slope_pts]
+    # y は下向き増加。水位が法面より上（y が小さい）側から交わる
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if (y0 - y_target) * (y1 - y_target) > 0:
+            continue
+        if y0 == y1:
+            return (x0, y_target)
+        t = (y_target - y0) / (y1 - y0)
+        if t < -1e-6 or t > 1 + 1e-6:
+            continue
+        return (x0 + t * (x1 - x0), y_target)
+    return None
+
+
+def _draw_water_symbol(draw: ImageDraw.ImageDraw, x: float, y: float, color=_BLUE) -> None:
+    """水位記号（頂点を水面に合わせた逆三角形 ▽ + その下の横線3本）。"""
+    cx = float(x)
+    cy = float(round(y))  # 頂点を水位ライン上にスナップ
+    half = 7.0
+    height = 10.0
+    # 頂点を水位ライン上、底辺は上方
+    draw.polygon(
+        [(cx - half, cy - height), (cx + half, cy - height), (cx, cy)],
+        outline=color,
+    )
+    # 頂点の下（水面下）に、上から順に短くなる横線
+    for i, w in enumerate((8.0, 5.0, 2.5)):
+        yy = cy + 3 + i * 3
+        draw.line([(cx - w, yy), (cx + w, yy)], fill=color, width=1)
+
+
+def _load_font(size: int = 14) -> ImageFont.ImageFont:
+    for name in (
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "DejaVuSans.ttf",
+        "Arial.ttf",
+    ):
+        try:
+            return ImageFont.truetype(name, size=size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def _remove_outer_frame(im: Image.Image) -> Image.Image:
+    """外周の黒い枠線を白で塗りつぶす。"""
+    import numpy as np
+
+    arr = np.array(im.convert("RGBA"), copy=True)
+    h, w = arr.shape[:2]
+    rgb = arr[:, :, :3]
+    # 枠線は alpha=0 の黒もあるため、RGB のみで判定
+    black = (rgb < 40).all(axis=2)
+
+    def whiten_row(y: int) -> None:
+        if black[y].mean() > 0.7:
+            arr[y, :, :] = (255, 255, 255, 255)
+
+    def whiten_col(x: int) -> None:
+        if black[:, x].mean() > 0.7:
+            arr[:, x, :] = (255, 255, 255, 255)
+
+    whiten_row(0)
+    whiten_row(h - 1)
+    whiten_col(0)
+    whiten_col(w - 1)
+    return Image.fromarray(arr, mode="RGBA")
+
+
+def render_seepage_on_section(
+    image_path: Path,
+    out_path: Path,
+    *,
+    elev_ref: float,
+    y_ref: float,
+    px_per_m: float,
+    river_elev: float,
+    river_x_left: float,
+    river_slope: Sequence[Sequence[float]] | None,
+    sensor_x: dict[str, float],
+    sensor_elev: dict[str, float],
+    when: pd.Timestamp | None = None,
+    section_title: str | None = None,
+    color: tuple[int, int, int, int] = _BLUE,
+) -> Path:
+    """断面 PNG に浸潤線・水位記号・標高ラベルを描いて保存する。"""
+    im = _remove_outer_frame(Image.open(image_path))
+    overlay = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    # 水位数字は従来 13/14 の 1.5 倍
+    font = _load_font(20)
+    font_r = _load_font(21)
+    font_meta = _load_font(16)
+    black = (0, 0, 0, 255)
+
+    y_river = elev_to_y(river_elev, elev_ref, y_ref, px_per_m)
+    meet = _intersect_slope(river_slope or [], y_river)
+    if meet is None:
+        # 法面未指定時は最左センサーより少し左で水平線を止める
+        xs = [sensor_x[p] for p in _PARTS if p in sensor_x]
+        meet_x = (min(xs) - 40) if xs else float(river_x_left) + 80
+        meet = (meet_x, y_river)
+
+    line_pts: list[tuple[float, float]] = [
+        (float(river_x_left), y_river),
+        (float(meet[0]), y_river),
+    ]
+    label_pts: list[tuple[str, float, float, float]] = []
+    for part in _PARTS:
+        if part not in sensor_x or part not in sensor_elev:
+            continue
+        x = float(sensor_x[part])
+        y = elev_to_y(sensor_elev[part], elev_ref, y_ref, px_per_m)
+        line_pts.append((x, y))
+        label_pts.append((part, x, y, sensor_elev[part]))
+
+    # 浸潤線
+    if len(line_pts) >= 2:
+        draw.line(line_pts, fill=color, width=2)
+
+    # 左上: 断面位置 + 日時（黒字）
+    title = section_title or Path(image_path).stem
+    if when is not None:
+        meta = f"{title}  {pd.Timestamp(when).strftime('%Y-%m-%d %H:%M')}"
+    else:
+        meta = str(title)
+    draw.text((8, 6), meta, fill=black, font=font_meta)
+
+    # 河川水位記号・標高（観測井より左の余白）
+    sym_x = float(river_x_left) + 36
+    _draw_water_symbol(draw, sym_x, y_river, color)
+    river_label = f"+{river_elev:.2f}m"
+    draw.text((sym_x + 12, y_river - 28), river_label, fill=color, font=font_r)
+
+    # 観測点ラベル: 観測井より下へ。隣接ラベルは段違いにして重なりを避ける
+    sample = "+00.000m"
+    th0 = draw.textbbox((0, 0), sample, font=font)[3]
+    # バー下端(~211)より下、画像下端から余裕
+    y_bottom = im.size[1] - 4
+    row_h = th0 + 2
+    # 2段: 下段=偶数列、上段=奇数列
+    y_row0 = y_bottom - th0
+    y_row1 = y_row0 - row_h
+    x_offsets = {"front": -22, "shoulder": 22, "slope": -22, "toe": 22}
+    for i, (part, x, y, elev) in enumerate(label_pts):
+        draw.ellipse([(x - 2, y - 2), (x + 2, y + 2)], fill=color)
+        label_y = y_row0 if i % 2 == 0 else y_row1
+        x_text = x + x_offsets.get(part, 0)
+        text = f"+{elev:.3f}m"
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw = bbox[2] - bbox[0]
+        x_text = min(max(x_text, tw / 2 + 2), im.size[0] - tw / 2 - 2)
+        # 観測井を避けるため、いったんバー下(y>=215)まで下ろしてから横へ
+        y_clear = max(y + 8, 215)
+        draw.line(
+            [(x, y), (x, y_clear), (x, label_y - 1), (x_text, label_y - 1)],
+            fill=_BLUE_SOFT,
+            width=1,
+        )
+        draw.text((x_text - tw / 2, label_y), text, fill=color, font=font)
+
+    composed = Image.alpha_composite(im, overlay)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    composed.convert("RGB").save(out_path, format="PNG")
+    return out_path
+
+
+def plot_seepage_sections(
+    *,
+    section_params: dict[str, Any] | None,
+    base_dir: str | Path,
+    stacked1: pd.DataFrame | None,
+    stacked3: pd.DataFrame | None,
+    rwl_slides: Sequence[float],
+    start_date,
+    end_date,
+    out_dir: Path,
+    verbose: bool = False,
+) -> list[Path]:
+    """設定に従い 7.8k / 8.0k 断面へ浸潤線を描画する。"""
+    if not section_params or not section_params.get("enabled", True):
+        return []
+    sections = section_params.get("sections") or []
+    if not sections:
+        return []
+
+    saved: list[Path] = []
+    rows_for_csv: list[dict[str, Any]] = []
+    base = Path(base_dir)
+
+    for sec in sections:
+        if not isinstance(sec, dict):
+            continue
+        sid = str(sec.get("id", ""))
+        img = _resolve_path(base, sec["image"])
+        if not img.is_file():
+            print(f"  [seepage] 画像なし: {img}")
+            continue
+        slide_i = int(sec.get("rwl_slide_index", 0))
+        slide = float(rwl_slides[slide_i]) if slide_i < len(rwl_slides) else float(rwl_slides[0])
+        when, river_elev = find_max_river_time(stacked1, slide, start_date, end_date)
+        if when is None or river_elev is None:
+            print(f"  [seepage] {sid}: 最高河川水位を決定できません")
+            continue
+        gwl = gwl_at_time(stacked3, when, sid)
+        if not gwl:
+            print(f"  [seepage] {sid}: 堤体内水位がありません ({when})")
+            continue
+
+        sensors_cfg = sec.get("sensors") or {}
+        sensor_x = {p: float(sensors_cfg[p]["x"]) for p in _PARTS if p in sensors_cfg and "x" in sensors_cfg[p]}
+        # sensors 省略時は flat map
+        if not sensor_x and all(k in sec for k in ("x_front", "x_shoulder", "x_slope", "x_toe")):
+            sensor_x = {
+                "front": float(sec["x_front"]),
+                "shoulder": float(sec["x_shoulder"]),
+                "slope": float(sec["x_slope"]),
+                "toe": float(sec["x_toe"]),
+            }
+
+        fig_name = sec.get("fig_name") or f"seepage-{sid.replace('.', '')}.png"
+        out_path = Path(out_dir) / fig_name
+        section_title = str(sec.get("title") or Path(sec["image"]).stem)
+        render_seepage_on_section(
+            img,
+            out_path,
+            elev_ref=float(sec["elev_ref"]),
+            y_ref=float(sec["y_ref"]),
+            px_per_m=float(sec["px_per_m"]),
+            river_elev=river_elev,
+            river_x_left=float(sec.get("river_x_left", 20)),
+            river_slope=sec.get("river_slope"),
+            sensor_x=sensor_x,
+            sensor_elev=gwl,
+            when=when,
+            section_title=section_title,
+        )
+        saved.append(out_path)
+        row = {
+            "section": sid,
+            "max_rwl_time": when.isoformat(sep=" "),
+            "river_elev_m": round(river_elev, 3),
+            **{
+                f"gwl_{p}_m": (None if p not in gwl else round(gwl[p], 3))
+                for p in _PARTS
+            },
+        }
+        rows_for_csv.append(row)
+        if verbose:
+            print(f"  [seepage] {sid} @ {when} RWL={river_elev:.3f} -> {out_path.name}")
+
+    if rows_for_csv:
+        # figures と同じケース配下の tables へ
+        tables_dir = Path(out_dir).parent / "tables"
+        tables_dir.mkdir(parents=True, exist_ok=True)
+        csv_path = tables_dir / "seepage-max-rwl.csv"
+        pd.DataFrame(rows_for_csv).to_csv(csv_path, index=False)
+    return saved

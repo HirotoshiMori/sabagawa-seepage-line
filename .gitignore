@@ -1,8 +1,5 @@
-# ===== Colab 不要・ローカル用（GitHub で追跡しない） =====
+# ===== ローカル用メモ（GitHub で追跡しない） =====
 context.md
-create_venv.sh
-pyproject.toml
-uv.lock
 
 # ===== 作業データ（GitHub 更新・Colab prepare でも消さない） =====
 # params-sample/ がテンプレ。初回だけ params/ へコピーし、以後は手編集を優先。

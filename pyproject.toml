@@ -1,0 +1,18 @@
+[project]
+name = "sabagawa-seepage-line"
+version = "0.1.0"
+description = "佐波川堤体の水位時系列図化と最高河川水位時点の浸潤線断面図"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "numpy>=2.0,<3",
+    "pandas>=2.0",
+    "matplotlib>=3.8",
+    "scipy>=1.10",
+    "natsort>=8.0",
+    "PyYAML>=6",
+    "Pillow>=10",
+    "ipykernel>=6",
+]
+
+[tool.uv]
+managed = true
