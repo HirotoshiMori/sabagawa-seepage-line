@@ -1,13 +1,67 @@
 import os, re, math
+from concurrent.futures import ThreadPoolExecutor
+from io import StringIO
+
 import pandas as pd
 import numpy as np
 from natsort import natsorted
-from io import StringIO
 
 try:
     import com_fs_ftr
 except ImportError:
     com_fs_ftr = None  # 傾斜データのフィルタ用。河川水位・堤体内水位のみ使う場合は不要
+
+
+def _oyo_serial_from_header(lines) -> int:
+    """OYO ヘッダ行から 7 桁シリアル番号を取り出す。"""
+    return int(re.search(r"(\d{7})", lines[12]).group(1))
+
+
+def _read_oyo_file(file_path: str, parts, SNs) -> pd.DataFrame:
+    """1 本の .oyo を読み、部位名列・datetime index の DataFrame を返す。
+
+    日時は日付列 + 時:分をベクトル結合して一括パースする（秒未満は切り捨て）。
+    """
+    header_lines = None
+    data_lines = None
+    for enc in ("utf-8", "cp932"):
+        try:
+            with open(file_path, "r", encoding=enc) as f:
+                all_lines = f.readlines()
+            header_lines = all_lines[:45]
+            # 従来どおり末尾1行（フッタ）を除外
+            data_lines = all_lines[45:-1] if len(all_lines) > 46 else all_lines[45:]
+            break
+        except UnicodeDecodeError:
+            continue
+    if header_lines is None:
+        with open(file_path, "r", encoding="cp932", errors="replace") as f:
+            all_lines = f.readlines()
+        header_lines = all_lines[:45]
+        data_lines = all_lines[45:-1] if len(all_lines) > 46 else all_lines[45:]
+
+    serial_number = _oyo_serial_from_header(header_lines)
+    try:
+        part_name = parts[SNs.index(serial_number)]
+    except ValueError:
+        raise ValueError(f"No part name found for serial number: {serial_number}")
+
+    if not data_lines:
+        return pd.DataFrame(columns=[part_name])
+
+    df = pd.read_csv(StringIO("".join(data_lines)), sep=r"\s+", header=None, engine="c")
+    if df.empty or df.shape[1] < 3:
+        return pd.DataFrame(columns=[part_name])
+
+    # col0=日付, col1=時刻(HH:MM:SS.s) → 分単位でベクトルパース
+    dates = df.iloc[:, 0].astype(str)
+    times = df.iloc[:, 1].astype(str).str.slice(0, 5)  # HH:MM
+    dt_index = pd.to_datetime(dates + " " + times, format="%Y/%m/%d %H:%M", errors="coerce")
+    values = pd.to_numeric(df.iloc[:, 2], errors="coerce")
+    out = pd.DataFrame({part_name: values.to_numpy()}, index=dt_index)
+    out = out[out.index.notna()]
+    out.index.name = "datetime"
+    return out
 
 
 def _confirm_and_delete(folder_path, filenames, data_label="データ"):
@@ -40,7 +94,7 @@ def _report_overlaps_conflicts_wl_rf(stacked_with_file, data_label="データ"):
     stacked_with_file = stacked_with_file.dropna(subset=["値"])
     if stacked_with_file.empty:
         return [], []
-    file_ranges = stacked_with_file.groupby("_file").agg(
+    file_ranges = stacked_with_file.groupby("_file", sort=False).agg(
         start=("日付", "min"), end=("日付", "max")
     ).reset_index()
     # 一方が他方を包含または同一の場合のみ「削除可能」として列挙
@@ -53,13 +107,14 @@ def _report_overlaps_conflicts_wl_rf(stacked_with_file, data_label="データ"):
                 deletable.append((r1["_file"], r2["_file"]))  # r1 は r2 に包含 → r1 削除可能
             elif s2 >= s1 and e2 <= e1:
                 deletable.append((r2["_file"], r1["_file"]))  # r2 は r1 に包含 → r2 削除可能
-    # 同一時刻で異なる値（衝突）→ 関与する2ファイル名のリスト
+    # 同一時刻で異なる値（衝突）— 値の種類数でベクトル判定
+    nunique = stacked_with_file.groupby("日付", sort=False)["値"].nunique()
+    conflict_dts = nunique.index[nunique > 1]
     conflicts = []
-    g = stacked_with_file.groupby("日付")
-    for dt, grp in g:
-        if grp["値"].nunique() > 1:
-            files = grp["_file"].unique().tolist()
-            conflicts.append({"datetime": dt, "files": files})
+    if len(conflict_dts) > 0:
+        hit = stacked_with_file[stacked_with_file["日付"].isin(conflict_dts)]
+        for dt, grp in hit.groupby("日付", sort=False):
+            conflicts.append({"datetime": dt, "files": grp["_file"].unique().tolist()})
     return deletable, conflicts
 
 
@@ -143,10 +198,11 @@ def proc_wl_rf_df(df):
     return stacked.astype(float)
 
 
-def proc_wl_rf_files(folder_path, report_overlaps_conflicts=True, verbose=True):
+def proc_wl_rf_files(folder_path, report_overlaps_conflicts=False, verbose=True):
     """河川水位・降雨フォルダを読み、日付 index・値 列の DataFrame を返す。
 
     優先: 年次 CSV（日時,データ,...）。無ければ旧月次 .dat。
+    report_overlaps_conflicts は通常オフ（必要時のみ True）。
     """
     if not os.path.isdir(folder_path):
         return pd.DataFrame(columns=["値"])
@@ -214,10 +270,8 @@ def _report_overlaps_conflicts_oyo(file_dfs):
     if len(file_dfs) < 2:
         return [], []
     deletable = []
-    conflicts = []
     long_rows = []
     for fname, df in file_dfs:
-        df = df.copy()
         for c in df.columns:
             if c == "balo":
                 continue
@@ -229,13 +283,12 @@ def _report_overlaps_conflicts_oyo(file_dfs):
     long_all = pd.concat(long_rows, ignore_index=True)
     long_all = long_all.dropna(subset=["値"])
 
-    file_part_ranges = long_all.groupby(["_file", "part"]).agg(
+    file_part_ranges = long_all.groupby(["_file", "part"], sort=False).agg(
         start=("datetime", "min"), end=("datetime", "max")
     ).reset_index()
     # 同じ部位で一方が他方を包含または同一の場合のみ削除可能として列挙
-    parts_seen = file_part_ranges["part"].unique()
-    for part in parts_seen:
-        sub = file_part_ranges[file_part_ranges["part"] == part]
+    for part, sub in file_part_ranges.groupby("part", sort=False):
+        sub = sub.reset_index(drop=True)
         for i in range(len(sub)):
             for j in range(i + 1, len(sub)):
                 r1, r2 = sub.iloc[i], sub.iloc[j]
@@ -245,11 +298,15 @@ def _report_overlaps_conflicts_oyo(file_dfs):
                 elif s2 >= s1 and e2 <= e1:
                     deletable.append({"part": part, "deletable": r2["_file"], "contained_in": r1["_file"]})
 
-    g = long_all.groupby(["datetime", "part"])
-    for (dt, part), grp in g:
-        if grp["値"].nunique() > 1:
-            files = grp["_file"].unique().tolist()
-            conflicts.append({"datetime": dt, "part": part, "files": files})
+    # 同一 (日時, 部位) で異なる値 — nunique でベクトル判定
+    nunique = long_all.groupby(["datetime", "part"], sort=False)["値"].nunique()
+    conflict_idx = nunique.index[nunique > 1]
+    conflicts = []
+    if len(conflict_idx) > 0:
+        keys = pd.MultiIndex.from_frame(long_all[["datetime", "part"]])
+        hit = long_all.loc[keys.isin(conflict_idx)]
+        for (dt, part), grp in hit.groupby(["datetime", "part"], sort=False):
+            conflicts.append({"datetime": dt, "part": part, "files": grp["_file"].unique().tolist()})
     return deletable, conflicts
 
 
@@ -268,52 +325,42 @@ def _format_oyo_overlap_conflict_reports(deletable, conflicts):
     return "\n".join(lines) if lines else None
 
 
-def proc_files_oyo(folder_path, parts, SNs, gw_elevs, nd=None, report_overlaps_conflicts=True, verbose=True):
+def proc_files_oyo(
+    folder_path,
+    parts,
+    SNs,
+    gw_elevs,
+    nd=None,
+    report_overlaps_conflicts=False,
+    verbose=True,
+    n_jobs: int = 1,
+):
     """指定したフォルダ内の.oyoファイルを読み込んで結合したdataframeを返す関数。
-    report_overlaps_conflicts=True のとき、重複・衝突を検出して表示する。
+
+    report_overlaps_conflicts=True のとき、重複・衝突を検出して表示する（通常実行はオフ）。
+    n_jobs>1 ならファイル読みをスレッド並列化する（Colab / ローカルディスク向け）。
     """
-
-    def read_dat_file_oyo(file_path, parts, SNs):
-        """指定した.datファイルを読み込んでdataframeに変換する関数"""
-        for enc in ("utf-8", "cp932"):
-            try:
-                with open(file_path, "r", encoding=enc) as f:
-                    lines = f.readlines()
-                break
-            except UnicodeDecodeError:
-                continue
-        else:
-            with open(file_path, "r", encoding="cp932", errors="replace") as f:
-                lines = f.readlines()
-
-        serial_number = int(re.search(r'(\d{7})', lines[12]).group(1))
-        try:
-            part_name = parts[SNs.index(serial_number)]
-        except ValueError:
-            raise ValueError(f"No part name found for serial number: {serial_number}")
-
-        data_str = ''.join(lines[45:-1])
-        df = pd.read_csv(StringIO(data_str), sep=r'\s+', header=None)
-        time_parts = df.iloc[:, 1].str.split(':')
-        new_time_strings = time_parts.str[0] + ':' + time_parts.str[1] + ':00'
-        datetime_strings = df.iloc[:, 0] + ' ' + new_time_strings
-        df['datetime'] = pd.to_datetime(datetime_strings)
-        df.set_index('datetime', inplace=True)
-        df.drop(df.columns[[0, 1, 3]], axis=1, inplace=True)
-        df.columns = [part_name] + df.columns[1:].tolist()
-        return df
-
     if not os.path.isdir(folder_path):
         raise FileNotFoundError(
             f"堤体内水位フォルダが存在しません: {folder_path}\n"
             "データは groundwater/ 直下、または groundwater/{{年}}/ に .oyo ファイルを置いてください。"
         )
 
-    dat_files = natsorted([f for f in os.listdir(folder_path) if f.endswith('.oyo')])
+    dat_files = natsorted([f for f in os.listdir(folder_path) if f.endswith(".oyo")])
     if not dat_files:
-        return pd.DataFrame()
+        empty = pd.DataFrame()
+        return empty, empty
 
-    file_dfs = [(f, read_dat_file_oyo(os.path.join(folder_path, f), parts, SNs)) for f in dat_files]
+    def _one(fname: str):
+        path = os.path.join(folder_path, fname)
+        return fname, _read_oyo_file(path, parts, SNs)
+
+    workers = max(1, int(n_jobs or 1))
+    if workers > 1 and len(dat_files) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(dat_files))) as pool:
+            file_dfs = list(pool.map(_one, dat_files))
+    else:
+        file_dfs = [_one(f) for f in dat_files]
     dfs = [df for _, df in file_dfs]
 
     if report_overlaps_conflicts and verbose and len(file_dfs) > 1:
@@ -481,21 +528,42 @@ def proc_files_inc(folder_path, parts, fnames, maint_dates, t_inc_params):
     return final_df, final_df_ftr, final_df_temp
 
 
-def process_data(flag, folder_path, verbose=True):
+def process_data(flag, folder_path, verbose=True, report_overlaps_conflicts=False):
     """河川水位・降雨フォルダを読み、日付 index・値 列の DataFrame を返す。"""
     if flag == 1:
         # proc_wl_rf_files は CSV/旧.dat とも縦持ちで返す
-        return proc_wl_rf_files(folder_path, verbose=verbose)
+        return proc_wl_rf_files(
+            folder_path,
+            report_overlaps_conflicts=report_overlaps_conflicts,
+            verbose=verbose,
+        )
     return None
 
 
-def process_data_oyo(flag, folder_path, parts, SNs, gw_elevs, ND, verbose=True):
+def process_data_oyo(
+    flag,
+    folder_path,
+    parts,
+    SNs,
+    gw_elevs,
+    ND,
+    verbose=True,
+    report_overlaps_conflicts=False,
+    n_jobs: int = 1,
+):
     """データ処理を一般化するためのヘルパー関数。
     戻り値: (balo 補正済み DataFrame, balo 補正なし DataFrame)。補正なしは図化の waterlevel-*-nobalo.png 用。
     """
     if flag == 1:
         merged_corrected, merged_nobalo = proc_files_oyo(
-            folder_path, parts, SNs, gw_elevs, nd=ND, verbose=verbose
+            folder_path,
+            parts,
+            SNs,
+            gw_elevs,
+            nd=ND,
+            report_overlaps_conflicts=report_overlaps_conflicts,
+            verbose=verbose,
+            n_jobs=n_jobs,
         )
         return merged_corrected, merged_nobalo
     return None, None

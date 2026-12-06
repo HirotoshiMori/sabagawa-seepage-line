@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +16,7 @@ from typing import Any
 import matplotlib.pyplot as plt
 
 _DEFAULT_FONT_SIZE = 12.0
+_COLAB_DATA_ROOT = Path("/content/sabagawa-seepage-line-data")
 
 
 @dataclass
@@ -30,6 +33,19 @@ class RunConfig:
     data_folder: str
     module_path: str
     verbose: bool = False
+    n_jobs: int = 1
+    report_overlaps_conflicts: bool = False
+    colab_stage_data: bool = True
+
+
+def _is_colab() -> bool:
+    if Path("/content").is_dir():
+        try:
+            import google.colab  # noqa: F401
+            return True
+        except ImportError:
+            return False
+    return False
 
 
 def _resolve_groundwater_folder(data_folder: str, year: int) -> str:
@@ -145,6 +161,63 @@ def _resolve_project_paths() -> tuple[Path, Path]:
     return params_dir, src_path
 
 
+def _dir_signature(path: Path) -> str:
+    """簡易シグネチャ: ファイル数と合計サイズ（再ステージ判定用）。"""
+    n_files = 0
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            if name.startswith("."):
+                continue
+            fp = Path(root) / name
+            try:
+                total += fp.stat().st_size
+            except OSError:
+                continue
+            n_files += 1
+    return f"{n_files}:{total}"
+
+
+def stage_data_for_colab(data_folder: str, enabled: bool = True) -> str:
+    """Colab で Drive 上の data を /content にコピーし、高速読み出し用パスを返す。
+
+    既に同内容がステージ済みならコピーをスキップする。
+    Colab 以外、または enabled=False のときは元の data_folder を返す。
+    """
+    src = Path(data_folder).expanduser().resolve()
+    if not enabled or not _is_colab():
+        return str(src)
+    if not src.is_dir():
+        raise FileNotFoundError(f"データフォルダが見つかりません: {src}")
+
+    dest = _COLAB_DATA_ROOT
+    marker = dest / ".stage_signature"
+    sig = _dir_signature(src)
+    if dest.is_dir() and marker.is_file() and marker.read_text(encoding="utf-8").strip() == sig:
+        print(f"[colab] ローカルデータを再利用: {dest}")
+        return str(dest)
+
+    if dest.exists():
+        shutil.rmtree(dest)
+    print(f"[colab] Drive → ローカルへデータコピー中: {src} -> {dest}")
+    shutil.copytree(src, dest, ignore=shutil.ignore_patterns(".DS_Store", ".*"))
+    marker.write_text(sig, encoding="utf-8")
+    print(f"[colab] ステージ完了: {dest}")
+    return str(dest)
+
+
+def _default_n_jobs(configured: Any) -> int:
+    if configured is not None:
+        try:
+            n = int(configured)
+            return max(1, n)
+        except (TypeError, ValueError):
+            pass
+    cpu = os.cpu_count() or 2
+    # Colab 無料枠はおおむね 2 CPU。過剰なスレッドは避ける。
+    return max(1, min(4, cpu))
+
+
 def bootstrap(config_files: list[str] | None = None) -> tuple[RunConfig, list[Path], Any, Path]:
     """
     環境セットアップを行い、RunConfig と params_list を返す。
@@ -189,6 +262,17 @@ def bootstrap(config_files: list[str] | None = None) -> tuple[RunConfig, list[Pa
         raise FileNotFoundError(f"モジュールパスが存在しません: {module_path}")
     sys.path.insert(0, os.path.abspath(module_path))
 
+    data_folder = paths["data_folder"]
+    if not os.path.isabs(data_folder):
+        data_folder = str((project_root / data_folder).resolve())
+
+    colab_stage = bool(rp.get("colab_stage_data", True))
+    data_folder = stage_data_for_colab(data_folder, enabled=colab_stage)
+
+    # ケース YAML 内の相対 data_folder もローカルステージ先を使うため base_cfg を更新
+    if "paths" in base_cfg and isinstance(base_cfg["paths"], dict):
+        base_cfg = {**base_cfg, "paths": {**base_cfg["paths"], "data_folder": data_folder}}
+
     run_config = RunConfig(
         use_cached_artifacts=rp.get("use_cached_artifacts", False),
         use_median_filter=fp.get("use_median_filter", False),
@@ -198,9 +282,12 @@ def bootstrap(config_files: list[str] | None = None) -> tuple[RunConfig, list[Pa
         sg_poly=fp.get("sg_poly", 3),
         save_both_filter_figures=fp.get("save_both_filter_figures", False),
         base_dir=base_dir,
-        data_folder=paths["data_folder"],
+        data_folder=data_folder,
         module_path=module_path,
         verbose=False,
+        n_jobs=_default_n_jobs(rp.get("n_jobs")),
+        report_overlaps_conflicts=bool(rp.get("report_overlaps_conflicts", False)),
+        colab_stage_data=colab_stage,
     )
     return run_config, params_list, base_cfg, params_dir
 
@@ -226,12 +313,34 @@ def run(
 
     cfg = run_config
     verbose = cfg.verbose
+    n_jobs = max(1, int(cfg.n_jobs or 1))
+    report_oc = cfg.report_overlaps_conflicts
 
-    def _run_one_case(params_path: Path, shared_data: tuple | None = None) -> None:
+    def _load_oyo(folder: str, obs_gwl, gwl_params):
+        return process_data_oyo(
+            obs_gwl,
+            folder,
+            gwl_params["parts"],
+            gwl_params["SNs"],
+            gwl_params["gw_elevs"],
+            gwl_params["ND"],
+            verbose=verbose,
+            report_overlaps_conflicts=report_oc,
+            n_jobs=n_jobs,
+        )
+
+    def _run_one_case(
+        params_path: Path,
+        shared_data: tuple | None = None,
+        gwl_by_year: dict[int, Any] | None = None,
+    ) -> None:
         params_path = params_path.resolve()
         case_cfg = load_params_with_base(
             params_path, base_cfg=base_cfg, params_dir=params_path.parent
         )
+        # ステージ済み data_folder をケースにも適用
+        if "paths" in case_cfg and isinstance(case_cfg["paths"], dict):
+            case_cfg["paths"] = {**case_cfg["paths"], "data_folder": cfg.data_folder}
         paths = case_cfg["paths"]
         obs_params = case_cfg["obs_params"]
         rwl_params = case_cfg["rwl_params"]
@@ -242,7 +351,7 @@ def run(
         # 表示水位 = 真尾水位 + slide（観測点ごと）
         offset1 = float(rwl_params["slide"][0])
         offset2 = float(rwl_params["slide"][1])
-        data_folder = paths["data_folder"]
+        data_folder = cfg.data_folder
 
         fig_cfg = case_cfg.get("figure") or {}
         plt.rcParams.update(_figure_rcparams(fig_cfg))
@@ -254,15 +363,15 @@ def run(
             stacked1, stacked2, stacked3_shared = shared_data
             # groundwater は年フォルダがあればケースごとに読む。直下配置なら shared_data で共有済み
             if stacked3_shared is None:
-                stacked3, _ = process_data_oyo(
-                    obs_params["GWL"],
-                    _resolve_groundwater_folder(data_folder, start_date.year),
-                    gwl_params["parts"],
-                    gwl_params["SNs"],
-                    gwl_params["gw_elevs"],
-                    gwl_params["ND"],
-                    verbose=verbose,
-                )
+                year = start_date.year
+                if gwl_by_year is not None and year in gwl_by_year:
+                    stacked3 = gwl_by_year[year]
+                else:
+                    stacked3, _ = _load_oyo(
+                        _resolve_groundwater_folder(data_folder, year),
+                        obs_params["GWL"],
+                        gwl_params,
+                    )
             else:
                 stacked3 = stacked3_shared
             save_artifacts(out, stacked1, stacked2, stacked3)
@@ -274,21 +383,23 @@ def run(
                 obs_params["RWL"],
                 os.path.join(data_folder, "riverlevel"),
                 verbose=verbose,
+                report_overlaps_conflicts=report_oc,
             )
             stacked2 = process_data(
                 obs_params["RF"],
                 os.path.join(data_folder, "rainfall"),
                 verbose=verbose,
+                report_overlaps_conflicts=report_oc,
             )
-            stacked3, _ = process_data_oyo(
-                obs_params["GWL"],
-                _resolve_groundwater_folder(data_folder, start_date.year),
-                gwl_params["parts"],
-                gwl_params["SNs"],
-                gwl_params["gw_elevs"],
-                gwl_params["ND"],
-                verbose=verbose,
-            )
+            year = start_date.year
+            if gwl_by_year is not None and year in gwl_by_year:
+                stacked3 = gwl_by_year[year]
+            else:
+                stacked3, _ = _load_oyo(
+                    _resolve_groundwater_folder(data_folder, year),
+                    obs_params["GWL"],
+                    gwl_params,
+                )
             save_artifacts(out, stacked1, stacked2, stacked3)
 
         write_case_tables(out, stacked1, stacked2, stacked3)
@@ -322,49 +433,88 @@ def run(
         out.finish_run()
         print(f"  done: {out.case_id}")
 
+    def _preload_gwl_by_year(
+        data_folder: str,
+        years: list[int],
+        obs_gwl,
+        gwl_params,
+    ) -> dict[int, Any]:
+        """年フォルダごとの堤体内水位を並列読み込みする。"""
+        if not years:
+            return {}
+        results: dict[int, Any] = {}
+
+        def _one(year: int):
+            folder = _resolve_groundwater_folder(data_folder, year)
+            stacked3, _ = _load_oyo(folder, obs_gwl, gwl_params)
+            return year, stacked3
+
+        workers = min(n_jobs, len(years))
+        if workers > 1 and len(years) > 1:
+            print(f"  [parallel] 堤体内水位を {len(years)} 年分・{workers} スレッドで読込")
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_one, y) for y in years]
+                for fut in as_completed(futs):
+                    year, stacked3 = fut.result()
+                    results[year] = stacked3
+                    print(f"  [gwl] {year} loaded")
+        else:
+            for y in years:
+                year, stacked3 = _one(y)
+                results[year] = stacked3
+        return results
+
     if len(params_list) > 1:
-        print(f"実行: {len(params_list)} 件")
+        print(f"実行: {len(params_list)} 件 (n_jobs={n_jobs})")
         shared_data = None
+        gwl_by_year: dict[int, Any] | None = None
         if not cfg.use_cached_artifacts:
             cfg0 = load_params_with_base(
                 params_list[0], base_cfg=base_cfg, params_dir=params_list[0].parent
             )
-            data_folder0 = cfg0["paths"]["data_folder"]
+            data_folder0 = cfg.data_folder
             obs0 = cfg0["obs_params"]
             gwl0 = cfg0["gwl_params"]
             stacked1 = process_data(
                 obs0["RWL"],
                 os.path.join(data_folder0, "riverlevel"),
                 verbose=verbose,
+                report_overlaps_conflicts=report_oc,
             )
             stacked2 = process_data(
                 obs0["RF"],
                 os.path.join(data_folder0, "rainfall"),
                 verbose=verbose,
+                report_overlaps_conflicts=report_oc,
             )
-            period0 = cfg0["period"]
-            start_date0 = datetime.strptime(period0["start_date"], "%Y-%m-%d")
+            years: list[int] = []
+            for p in params_list:
+                c = load_params_with_base(p, base_cfg=base_cfg, params_dir=p.parent)
+                y = datetime.strptime(c["period"]["start_date"], "%Y-%m-%d").year
+                years.append(y)
+            years_unique = sorted(set(years))
+
             stacked3_shared = None
-            if not _groundwater_uses_year_subfolders(data_folder0, start_date0.year):
-                gwl_folder = _resolve_groundwater_folder(data_folder0, start_date0.year)
-                stacked3_shared, _ = process_data_oyo(
-                    obs0["GWL"],
-                    gwl_folder,
-                    gwl0["parts"],
-                    gwl0["SNs"],
-                    gwl0["gw_elevs"],
-                    gwl0["ND"],
-                    verbose=verbose,
+            if years_unique and not _groundwater_uses_year_subfolders(
+                data_folder0, years_unique[0]
+            ):
+                gwl_folder = _resolve_groundwater_folder(data_folder0, years_unique[0])
+                stacked3_shared, _ = _load_oyo(gwl_folder, obs0["GWL"], gwl0)
+            else:
+                gwl_by_year = _preload_gwl_by_year(
+                    data_folder0, years_unique, obs0["GWL"], gwl0
                 )
             shared_data = (stacked1, stacked2, stacked3_shared)
         for p in params_list:
-            _run_one_case(p, shared_data=shared_data)
+            _run_one_case(p, shared_data=shared_data, gwl_by_year=gwl_by_year)
         print("完了.")
     else:  # 単一ケース
         params_path = params_list[0].resolve()
         case_cfg = load_params_with_base(
             params_path, base_cfg=base_cfg, params_dir=params_dir
         )
+        if "paths" in case_cfg and isinstance(case_cfg["paths"], dict):
+            case_cfg["paths"] = {**case_cfg["paths"], "data_folder": cfg.data_folder}
         out = OutputManager.from_params(str(params_path))
         out.start_run()
         obs_params = case_cfg["obs_params"]
@@ -373,7 +523,7 @@ def run(
         period = case_cfg["period"]
         start_date = datetime.strptime(period["start_date"], "%Y-%m-%d")
         end_date = datetime.strptime(period["end_date"], "%Y-%m-%d")
-        print(f"実行: 1 件 ({params_path.name})")
+        print(f"実行: 1 件 ({params_path.name}, n_jobs={n_jobs})")
 
         if cfg.use_cached_artifacts and artifact_cache_available(out):
             stacked1, stacked2, stacked3 = load_artifacts(out)
@@ -383,20 +533,18 @@ def run(
                 obs_params["RWL"],
                 os.path.join(cfg.data_folder, "riverlevel"),
                 verbose=verbose,
+                report_overlaps_conflicts=report_oc,
             )
             stacked2 = process_data(
                 obs_params["RF"],
                 os.path.join(cfg.data_folder, "rainfall"),
                 verbose=verbose,
+                report_overlaps_conflicts=report_oc,
             )
-            stacked3, _ = process_data_oyo(
-                obs_params["GWL"],
+            stacked3, _ = _load_oyo(
                 _resolve_groundwater_folder(cfg.data_folder, start_date.year),
-                gwl_params["parts"],
-                gwl_params["SNs"],
-                gwl_params["gw_elevs"],
-                gwl_params["ND"],
-                verbose=verbose,
+                obs_params["GWL"],
+                gwl_params,
             )
             save_artifacts(out, stacked1, stacked2, stacked3)
 
