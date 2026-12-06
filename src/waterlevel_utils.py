@@ -128,6 +128,27 @@ def write_case_tables(
         stacked3.to_csv(out.table_path("groundwater.csv"))
 
 
+def _max_rwl_72h_window(
+    stacked1: pd.DataFrame | None,
+    slide: float,
+    start_date,
+    end_date,
+) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp] | None:
+    """最高河川水位日の前日0時〜翌日24時（計72時間）の窓を返す。
+
+    Returns: (window_start, window_end, max_time) or None
+    """
+    from seepage_section import find_max_river_time
+
+    when, _elev = find_max_river_time(stacked1, slide, start_date, end_date)
+    if when is None:
+        return None
+    max_day = pd.Timestamp(when).normalize()
+    window_start = max_day - pd.Timedelta(days=1)
+    window_end = max_day + pd.Timedelta(days=2) - pd.Timedelta(seconds=1)
+    return window_start, window_end, pd.Timestamp(when)
+
+
 def plot_waterlevel_figures(
     out: "OutputManager",
     cfg: dict,
@@ -149,7 +170,7 @@ def plot_waterlevel_figures(
     """
     水位・降雨・堤体内水位のグラフを描画し figures/ に保存する。
     フィルタ有効かつ save_both_filter_figures のとき、適用前（unfiltered）と適用後の両方を保存。
-    断面図への浸潤線追記（section_params）もここで行う。
+    最高水位日を中心とした 72 時間図、および断面への浸潤線追記も行う。
     """
     graph_params = cfg["graph_params"]
     filter_on = use_median_filter or use_sg_filter
@@ -175,6 +196,24 @@ def plot_waterlevel_figures(
             **plot_kw,
         )
     plt_wl_rf(stacked3=stacked3_plot, **plot_kw)
+
+    # 最高河川水位日の前日・当日・翌日（72時間）を同じフォーマットで図化
+    win = _max_rwl_72h_window(stacked1, offset1, start_date, end_date)
+    if win is not None:
+        w_start, w_end, max_time = win
+        plot_kw_72h = {
+            **plot_kw,
+            "start_date": w_start,
+            "end_date": w_end,
+        }
+        plt_wl_rf(
+            stacked3=stacked3_plot,
+            fig_name_7_8k="waterlevel-7.8k-max72h.png",
+            fig_name_8_0k="waterlevel-8.0k-max72h.png",
+            fig_name_combined="waterlevel-combined-max72h.png",
+            **plot_kw_72h,
+        )
+        print(f"  [max72h] {max_time} -> {w_start.date()} .. {w_end.date()}")
 
     # 最高河川水位時点の浸潤線を断面図へ追記
     section_params = cfg.get("section_params")
