@@ -103,19 +103,57 @@ def _draw_water_symbol(draw: ImageDraw.ImageDraw, x: float, y: float, color=_BLU
         draw.line([(cx - w, yy), (cx + w, yy)], fill=color, width=1)
 
 
+def _font_candidates() -> list[str]:
+    """Mac / Colab で同じ字形になるよう、matplotlib 同梱 DejaVu を最優先する。"""
+    names: list[str] = []
+    try:
+        import matplotlib
+
+        bundled = Path(matplotlib.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"
+        if bundled.is_file():
+            names.append(str(bundled))
+    except Exception:
+        pass
+    names.extend(
+        (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "DejaVuSans.ttf",
+            "Arial.ttf",
+        )
+    )
+    return names
+
+
 def _load_font(size: int = 14) -> ImageFont.ImageFont:
-    for name in (
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "DejaVuSans.ttf",
-        "Arial.ttf",
-    ):
+    for name in _font_candidates():
         try:
             return ImageFont.truetype(name, size=size)
         except OSError:
             continue
     return ImageFont.load_default()
+
+
+def _font_for_pixel_height(sample: str, target_h: float) -> ImageFont.ImageFont:
+    """描画後の文字高さが target_h [px] に近づくフォントを返す（環境差を吸収）。"""
+    target = max(8.0, float(target_h))
+    lo, hi = 8, 72
+    best = _load_font(14)
+    best_err = 1e9
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        font = _load_font(mid)
+        bbox = font.getbbox(sample)
+        h = float(bbox[3] - bbox[1])
+        err = abs(h - target)
+        if err < best_err:
+            best, best_err = font, err
+        if h < target:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 def _remove_outer_frame(im: Image.Image) -> Image.Image:
@@ -157,16 +195,19 @@ def render_seepage_on_section(
     sensor_elev: dict[str, float],
     when: pd.Timestamp | None = None,
     section_title: str | None = None,
+    elev_label_height_px: float | None = None,
     color: tuple[int, int, int, int] = _BLUE,
 ) -> Path:
     """断面 PNG に浸潤線・水位記号・標高ラベルを描いて保存する。"""
     im = _remove_outer_frame(Image.open(image_path))
     overlay = Image.new("RGBA", im.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    # 断面 PNG が小さい（約 870x270）ので、CAD 文字に近いサイズにする
-    font = _load_font(28)
-    font_r = _load_font(30)
-    font_meta = _load_font(18)
+    # 文字サイズは「画像上の目標高さ[px]」で決める（OS フォント差を吸収）
+    # 既定: 画像高さの約 6%（872x270 なら ≈16px ≈ DejaVu 22pt）
+    elev_h = float(elev_label_height_px) if elev_label_height_px else max(12.0, im.size[1] * 0.06)
+    font = _font_for_pixel_height("+12.495m", elev_h)
+    font_r = _font_for_pixel_height("+12.56m", elev_h * 1.05)
+    font_meta = _font_for_pixel_height("7k800  2022-09-19 13:00", elev_h * 0.75)
     black = (0, 0, 0, 255)
 
     y_river = elev_to_y(river_elev, elev_ref, y_ref, px_per_m)
@@ -301,6 +342,7 @@ def plot_seepage_sections(
         fig_name = sec.get("fig_name") or f"seepage-{sid.replace('.', '')}.png"
         out_path = Path(out_dir) / fig_name
         section_title = str(sec.get("title") or Path(sec["image"]).stem)
+        elev_h = section_params.get("elev_label_height_px", sec.get("elev_label_height_px"))
         render_seepage_on_section(
             img,
             out_path,
@@ -314,6 +356,7 @@ def plot_seepage_sections(
             sensor_elev=gwl,
             when=when,
             section_title=section_title,
+            elev_label_height_px=None if elev_h is None else float(elev_h),
         )
         saved.append(out_path)
         row = {

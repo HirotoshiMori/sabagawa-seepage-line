@@ -100,6 +100,9 @@ rwl_params:
 # section-base/7k800.png・8k000.png に、期間内の最高河川水位とその時刻の堤体内水位を青線で描く。
 section_params:
   enabled: true
+  # 水位数字の目標高さ [px]（画像上）。Mac/Colab 共通。未指定なら画像高さ×0.06。
+  # 小さくしたい: 14〜15 / 大きくしたい: 18〜20
+  elev_label_height_px: 16
   sections:
     - id: "7.8k"
       title: "7k800"
