@@ -156,6 +156,27 @@ def _font_for_pixel_height(sample: str, target_h: float) -> ImageFont.ImageFont:
     return best
 
 
+def _well_bottom_y(gray, x: float, *, min_run: int = 20) -> float | None:
+    """観測井戸の縦線下端 Y を返す。見つからなければ None。"""
+    import numpy as np
+
+    xi = int(round(float(x)))
+    if xi < 0 or xi >= gray.shape[1]:
+        return None
+    col = gray[:, xi] < 100
+    padded = np.concatenate([[False], col, [False]])
+    d = np.diff(padded.astype(np.int8))
+    starts = np.where(d == 1)[0]
+    ends = np.where(d == -1)[0]
+    runs = [(int(s), int(e), int(e - s)) for s, e in zip(starts, ends) if e - s >= min_run]
+    if not runs:
+        return None
+    # 上〜中腹から伸びる最長の縦線の下端を井戸底とする
+    h = int(gray.shape[0])
+    cand = [r for r in runs if r[0] < h * 0.75] or runs
+    return float(max(cand, key=lambda r: r[2])[1])
+
+
 def _remove_outer_frame(im: Image.Image) -> Image.Image:
     """外周の黒い枠線を白で塗りつぶす。"""
     import numpy as np
@@ -243,15 +264,12 @@ def render_seepage_on_section(
     sample = "+00.000m"
     sb0 = font.getbbox(sample)
     th0 = int(sb0[3] - sb0[1])
-    row_gap = 5
-    bottom_margin = 12
-    # draw.text((x,y)) の実インク下端 ≈ y + sb0[3] なので、2段＋余白分の白帯を確保
-    pad_bottom = int(sb0[3] + th0 + row_gap + bottom_margin + 10)
-    im = Image.new("RGBA", (bw, bh + pad_bottom), (255, 255, 255, 255))
-    im.paste(base, (0, 0))
-    overlay = Image.new("RGBA", im.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    canvas_w, canvas_h = im.size
+    label_gap = 6
+    stagger = th0 + 4
+
+    import numpy as np
+
+    gray = np.asarray(base.convert("L"))
 
     y_river = elev_to_y(river_elev, elev_ref, y_ref, px_per_m)
     meet = _intersect_slope(river_slope or [], y_river)
@@ -273,6 +291,23 @@ def render_seepage_on_section(
         y = elev_to_y(sensor_elev[part], elev_ref, y_ref, px_per_m)
         line_pts.append((x, y))
         label_pts.append((part, x, y, sensor_elev[part]))
+
+    # 井戸底のすぐ下を共通の高さ帯にする（一番低い井戸底に合わせる）
+    bottoms: list[float] = []
+    for _part, x, y, _elev in label_pts:
+        yb = _well_bottom_y(gray, x)
+        if yb is None:
+            yb = max(y + 24.0, float(bh) * 0.6)
+        bottoms.append(max(float(yb), float(y)))
+    y_band0 = (max(bottoms) if bottoms else float(bh) * 0.65) + label_gap
+    y_band1 = y_band0 + stagger
+    # ラベルが画像下端をはみ出す分だけ白帯を足す
+    pad_bottom = max(0, int(y_band1 + sb0[3] + 8 - bh))
+    im = Image.new("RGBA", (bw, bh + pad_bottom), (255, 255, 255, 255))
+    im.paste(base, (0, 0))
+    overlay = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    canvas_w, canvas_h = im.size
 
     # 浸潤線
     if len(line_pts) >= 2:
@@ -304,50 +339,20 @@ def render_seepage_on_section(
         margin=2,
     )
 
-    # 観測点ラベル（上下位置は下余白で揃える）
-    # - 川裏法肩 (shoulder): 同じ高さ帯で井戸の左側へ旗出し
-    # - その他: 下余白へ。隣接は段違い
-    y_row0 = canvas_h - bottom_margin - int(sb0[3])
-    y_row1 = y_row0 - th0 - row_gap
-    x_offsets = {"front": -36, "slope": 36, "toe": 36}
+    # 観測点ラベル: 観測井戸の縦線下端付近。隣接は左右・段違い。
+    side_sign = {"front": -1, "shoulder": -1, "slope": 1, "toe": 1}
     for i, (part, x, y, elev) in enumerate(label_pts):
         draw.ellipse([(x - 2, y - 2), (x + 2, y + 2)], fill=color)
         text = f"+{elev:.3f}m"
         tb = font.getbbox(text)
         tw = tb[2] - tb[0]
-        label_y = y_row0 if i % 2 == 0 else y_row1
-        y_clear = max(y + 8, bh - 4)
-        line_y = max(label_y - 1, y_clear)
-
-        if part == "shoulder":
-            # 下へ下ろしてから左へ旗出し（他ラベルと同じ高さ帯）
-            gap = 8
-            x_right = x - gap
-            x_left = x_right - tw
-            if x_left < 2:
-                x_left = 2.0
-                x_right = x_left + tw
-            draw.line(
-                [(x, y), (x, line_y), (x_right, line_y)],
-                fill=_BLUE_SOFT,
-                width=1,
-            )
-            _draw_text_fit(
-                draw,
-                (x_left, label_y),
-                text,
-                font=font,
-                fill=color,
-                canvas_w=canvas_w,
-                canvas_h=canvas_h,
-                margin=bottom_margin,
-            )
-            continue
-
-        x_text = x + x_offsets.get(part, 0)
+        label_y = y_band0 if i % 2 == 0 else y_band1
+        sign = side_sign.get(part, 1 if i % 2 else -1)
+        x_text = x + sign * (tw / 2 + 6)
         x_text = min(max(x_text, tw / 2 + 2), canvas_w - tw / 2 - 2)
+        mid_y = label_y + tb[1] + th0 / 2
         draw.line(
-            [(x, y), (x, line_y), (x_text, line_y)],
+            [(x, y + 3), (x, mid_y), (x_text, mid_y)],
             fill=_BLUE_SOFT,
             width=1,
         )
@@ -359,7 +364,7 @@ def render_seepage_on_section(
             fill=color,
             canvas_w=canvas_w,
             canvas_h=canvas_h,
-            margin=bottom_margin,
+            margin=2,
         )
 
     composed = Image.alpha_composite(im, overlay)
